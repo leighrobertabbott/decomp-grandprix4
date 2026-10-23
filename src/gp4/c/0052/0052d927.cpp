@@ -31,4 +31,4 @@ void __cdecl FUN_0052d927(gp4::Regs* r) {
     r->edi = c.edi;
     r->eflags = gp4::flags::merge(r->eflags, c.eflags);
 }
-GP4_IMPL(0x0052d927, FUN_0052d927, "regs() -> (eax, ecx, esi, edi, cf, pf, af, zf, sf, of); globals=fuzz:i32; emu=skip:win32 MapVirtualKeyA")
+GP4_IMPL(0x0052d927, FUN_0052d927, "regs() -> (eax, ecx, esi, edi, cf, pf, af, zf, sf, of); globals=layout=presets_007ab5b4+sel_007ab544+captions_0052e131")

@@ -51,4 +51,4 @@ void __cdecl FUN_0052e131(gp4::Regs* r) {
     }
     r->eflags = gp4::flags::merge(r->eflags, flags);
 }
-GP4_IMPL(0x0052e131, FUN_0052e131, "regs(eax:u32[0..3]) -> (cf, pf, af, zf, sf, of); globals=fuzz:i32; emu=skip:win32 MapVirtualKeyA")
+GP4_IMPL(0x0052e131, FUN_0052e131, "regs(eax:u32[0..7]) -> (cf, pf, af, zf, sf, of); globals=layout=captions_0052e131; gfields={0x007ab5b4*208/2:u16{0,0x1e,0x2130,0x41,0x1c}}")

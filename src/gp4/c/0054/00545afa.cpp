@@ -1,0 +1,31 @@
+#include <gp4/gp4.h>
+#include <gp4/flags.h>
+
+// pushal/popal wrapper that draws a three-part status line. 0x00546293 first sets the text cursor from the
+// arguments (column 0x28, row 3). Then the scripts [0x007ad894] + 0xac0, 0xb3 and [0x007ad894] + 0xa7c
+// are expanded one after the other into the buffer at 0x00823100 (0x0054d798, the cursor edi carries over) and
+// the buffer is drawn with 0x005461b9. popal restores every register; the flags are those the drawer leaves.
+// FUNCTION: GP4 0x00545afa
+void __cdecl FUN_00545afa(gp4::Regs* r) {
+    gp4::Regs c = *r;
+    c.st_in = 0;
+    c.st_out = 0;
+    c.st_xin_mask = 0;
+    c.st_xout_mask = 0;
+
+    const uint32_t cursor_args[2] = {0x28u, 3u};
+    gp4::call_regs_stdcall(0x00546293, c, cursor_args);
+
+    c.edi = 0x00823100u;
+    c.esi = GP4_GLOBAL(uint32_t, 0x007ad894) + 0xac0u;
+    gp4::call_regs(0x0054d798, c);
+    c.esi = 0xb3u;
+    gp4::call_regs(0x0054d798, c);
+    c.esi = GP4_GLOBAL(uint32_t, 0x007ad894) + 0xa7cu;
+    gp4::call_regs(0x0054d798, c);
+    c.esi = 0x00823100u;
+    gp4::call_regs(0x005461b9, c);
+
+    r->eflags = gp4::flags::merge(r->eflags, c.eflags);
+}
+GP4_IMPL(0x00545afa, FUN_00545afa, "regs() -> (cf, pf, af, zf, sf, of); gfields={0x007ad894:u32[0..16], 0x00835b12:ptr[0x40]:u8{=0,1,2,3,5,6,7,8,9,0xa,0xb,0xc,0xd,0xe,0xf,0x10,0x11,0x12,0x13,0x14,0x20,0x41,0x7f,0x80,0xff}, 0x00838236*17/4:ptr[0x40]:u8{=0,1,2,3,5,6,7,8,9,0xa,0xb,0xc,0xd,0xe,0xf,0x10,0x11,0x12,0x13,0x14,0x20,0x41,0x7f,0x80,0xff}, 0x00838346*17/4:ptr[0x40]:u8{=0,1,2,3,5,6,7,8,9,0xa,0xb,0xc,0xd,0xe,0xf,0x10,0x11,0x12,0x13,0x14,0x20,0x41,0x7f,0x80,0xff}, 0x007ab53c:u8[1..255], 0x00831568:ptr[0x2000]:bytes, 0x00b1bf40:u32{=0x20,0x40,0x80}, 0x00b1bf80:u32[0..8]}")

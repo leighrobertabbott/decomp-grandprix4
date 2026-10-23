@@ -17,6 +17,7 @@ Only in-scope GP4 code ever executes here.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -46,6 +47,7 @@ CW_SLOT = TRAP + 0x0F00
 ST_IN = TRAP + 0x0800
 ST_OUT = TRAP + 0x0900
 ST_EXT_OUT = TRAP + 0x0B00
+FRSTOR_SLOT = TRAP + 0x0C00          # [capture-replay patch] replay: a captured 108-byte FNSAVE image
 FLAGS_SLOT = TRAP + 0x0A00
 IMPORT_TRAPS = TRAP + 0x1000
 GDT_ADDR, TIB_ADDR = 0x7FFC0000, 0x7FFD0000
@@ -141,6 +143,7 @@ class RunResult:
     insns: int = 0
     blocks: set[int] = field(default_factory=set)
     branches: set[tuple[int, bool]] = field(default_factory=set)
+    entry_esp: int = 0               # esp when the stub called the target, minus nothing (the stack block)
 
 
 @dataclass
@@ -153,6 +156,9 @@ class Coverage:
     # branchless conditionals (setcc/cmovcc) -> condition code: both outcomes are obligations like
     # branch directions (true counts as "taken"), so a constant-result reconstruction cannot pass
     conds: dict[int, str] = field(default_factory=dict)
+    # blocks no completing run can execute: an assertion trap (int3/ud2/hlt) or a 'jmp $' hang
+    # loop. A case reaching one is invalid for the original, so they are never obligations.
+    traps: set[int] = field(default_factory=set)
 
 
 _CC = {"o": lambda f: f >> 11 & 1, "no": lambda f: not f >> 11 & 1,
@@ -199,7 +205,9 @@ def target_coverage(gp4: Binary, addr: int, function_starts: set[int] | None = N
     for table, count in body.jtables:
         blocks.update(gp4.u32(table + 4 * k) for k in range(count)
                       if gp4.u32(table + 4 * k) in body.insns)
-    return Coverage(set(body.insns), blocks, branches, sorted(constants), conds)
+    traps = {b for b in blocks if b != addr and (body.insns[b].mn in ("int3", "ud2", "hlt")
+                                                or body.insns[b].mn == "jmp" and _int(body.insns[b].ops) == b)}
+    return Coverage(set(body.insns), blocks, branches, sorted(constants), conds, traps)
 
 
 class Machine:
@@ -233,6 +241,11 @@ class Machine:
         self.fpucw = fpucw
         self.coverage: Coverage | None = None
         self.trace_original = False
+        self.stub_returns: dict[int, int] = {}    # address -> stack bytes its ret pops (replay stubs)
+        self.stubbed_calls = 0
+        # left out of a bridge call's memory digest: stacks, the regs block, the harness (replay sets the case's)
+        self.digest_excl = [(STACK_LO, STACK_LO + STACK_SIZE), (REGS_ADDR & ~0xFFFF, (REGS_ADDR & ~0xFFFF) + 0x10000),
+                            (TRAP, TRAP + TRAP_SIZE)]
         self.trace_blocks: set[int] = set()
         self.trace_branches: set[tuple[int, bool]] = set()
         self.pending_branch: tuple[int, int, int] | None = None
@@ -245,15 +258,24 @@ class Machine:
         uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
         uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._on_unmapped)
         uc.hook_add(UC_HOOK_CODE, self._on_import, begin=IMPORT_TRAPS, end=TRAP + TRAP_SIZE - 1)
-        uc.hook_add(UC_HOOK_CODE, self._on_code)
+        self._code_hook = uc.hook_add(UC_HOOK_CODE, self._on_code)
+        self._fast_hooks: list = []
         # Bytes of GP4's writable data the original reads before writing them:
         # its data inputs. Reported when no case varied them (static-image proof).
         self.data_reads: set[int] = set()
         self.run_written: set[int] = set()
+        self._data_hooks: list = []
         for s in gp4.sections:
             if s.writable and s.in_scope:
-                uc.hook_add(UC_HOOK_MEM_READ, self._on_data_read, begin=s.va, end=s.end - 1)
-                uc.hook_add(UC_HOOK_MEM_WRITE, self._on_data_write, begin=s.va, end=s.end - 1)
+                self._data_hooks.append(uc.hook_add(UC_HOOK_MEM_READ, self._on_data_read, begin=s.va, end=s.end - 1))
+                self._data_hooks.append(uc.hook_add(UC_HOOK_MEM_WRITE, self._on_data_write, begin=s.va, end=s.end - 1))
+
+    def drop_data_input_tracking(self) -> None:
+        """For replay: real captured states are not varied, so the data-input record (only used
+        for the unvaried-inputs warning of generated cases) is a per-read cost with no use."""
+        for h in self._data_hooks:
+            self.uc.hook_del(h)
+        self._data_hooks = []
 
     def run_init(self, addrs: list[int]) -> list[str]:
         """Run GP4's own initialisers once and make the result the pristine state."""
@@ -316,6 +338,12 @@ class Machine:
 
     def _on_unmapped(self, uc, access, address, size, value, user):
         self.fault = f"unmapped access at {address:#010x} (eip={uc.reg_read(X.UC_X86_REG_EIP):#010x})"
+        # the write hook already marked the page dirty: an unmapped page must not be restored later
+        for pg in {address & ~(PAGE - 1), (address + max(size, 1) - 1) & ~(PAGE - 1)}:
+            try:
+                uc.mem_read(pg, 1)
+            except UcError:
+                self.dirty.discard(pg)
         return False
 
     def _on_import(self, uc, address, size, user):
@@ -341,6 +369,33 @@ class Machine:
 
     def _on_code(self, uc, address, size, user):
         self.insns += 1
+        pop = self.stub_returns.get(address)
+        if pop is not None:      # replay: a bridge returns at once (ret N), both runs alike
+            esp = uc.reg_read(X.UC_X86_REG_ESP)
+            ret = struct.unpack("<I", bytes(uc.mem_read(esp, 4)))[0]
+            flags = uc.reg_read(X.UC_X86_REG_EFLAGS)
+            # An observed event like an import call: which bridge, its register inputs and arithmetic
+            # flags, and the memory written so far outside the stack (what the real bridge would read),
+            # so the original and the reconstruction must make the same bridge calls in the same order.
+            regs = tuple(uc.reg_read(GPR_ID[r]) for r in ("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"))
+            mem = hashlib.sha1()
+            for pg in sorted(self.dirty):
+                if not any(a <= pg < b for a, b in self.digest_excl):
+                    cur = bytes(uc.mem_read(pg, PAGE))
+                    if cur != self._baseline_page(pg):
+                        mem.update(pg.to_bytes(4, "little") + cur)
+            # entry flags are not an input: every stubbed bridge starts pushal + a flag writer
+            self.stubs.log.append(("bridge", address) + regs + (int(mem.hexdigest()[:15], 16),))
+            # The real bridges (pushal; call ...; popal; ret) keep the registers but return the flags their
+            # subsystem leaves: return fixed scrambled flags, so code that must take them from the call
+            # (not keep its own) is told apart. Same value in both runs for the same call.
+            k = hashlib.sha1(f"{address:x}/{self.stubbed_calls}".encode()).digest()[0]
+            arith = ((k & 1) | (k & 2) << 1 | (k & 4) << 2 | (k & 8) << 3 | (k & 16) << 3 | (k & 32) << 6) & 0x8D5
+            uc.reg_write(X.UC_X86_REG_EFLAGS, (flags & ~0x8D5) | arith)
+            uc.reg_write(X.UC_X86_REG_ESP, esp + 4 + pop)
+            uc.reg_write(X.UC_X86_REG_EIP, ret)
+            self.stubbed_calls += 1
+            return
         if address == self.return_pc:
             tag = uc.reg_read(X.UC_X86_REG_FPTAG)
             self.return_fp = (sum(((tag >> (2 * k)) & 3) != 3 for k in range(8)),
@@ -377,6 +432,37 @@ class Machine:
             taken, fallthrough = cov.branches[address]
             self.pending_branch = (address, taken, fallthrough)
 
+    def _baseline_page(self, pg: int) -> bytes | None:
+        """A page as the case started: the applied capture state (replay) or the pristine image."""
+        ap = getattr(self, "applied_pages", None)
+        if ap is not None and pg in ap:
+            return ap[pg]
+        for a, n in self.regions:
+            if a <= pg < a + n:
+                return self.pristine[a][pg - a: pg - a + PAGE]
+        return None
+
+    def set_fast(self, on: bool) -> None:
+        """Without the per-instruction hook (no coverage, no rep-flag repair, no instruction count).
+        NOT equivalent to a normal run: Unicorn 2.1.x corrupts CF/OF/AF after a rep string op that
+        directly follows a flag writer while the memory-write hook is installed, and only the
+        per-instruction hook repairs it (oracle review 2026-10-23). For measurements only: no run
+        whose result is compared, recorded or derived from may use it."""
+        uc = self.uc
+        if on and self._code_hook is not None:
+            uc.hook_del(self._code_hook)
+            self._code_hook = None
+            for a in self.stub_returns:
+                self._fast_hooks.append(uc.hook_add(UC_HOOK_CODE, self._on_code, begin=a, end=a))
+            for lo, hi in self.excluded_code:
+                self._fast_hooks.append(uc.hook_add(UC_HOOK_CODE, self._on_code, begin=lo, end=hi - 1))
+            self._fast_hooks.append(uc.hook_add(UC_HOOK_CODE, self._on_code, begin=STUB, end=STUB + 0x2FF))
+        elif not on and self._code_hook is None:
+            for h in self._fast_hooks:
+                uc.hook_del(h)
+            self._fast_hooks = []
+            self._code_hook = uc.hook_add(UC_HOOK_CODE, self._on_code)
+
     # ------------------------------------------------------------ run
     def reset(self):
         for page in self.dirty:
@@ -391,14 +477,25 @@ class Machine:
 
     def call(self, target: int, *, regs: dict[str, int], stack: bytes, st_in: list[float],
              n_st_out: int, capture_flags: bool, maxinsn: int, input_flags: int = 0x202,
-             stack_noise: bytes | None = None) -> RunResult:
+             stack_noise: bytes | None = None, esp_at: int | None = None,
+             frstor: bytes | None = None, stack_top: int | None = None,
+             fpucw_override: int | None = None) -> RunResult:   # [capture-replay patch]
+        """esp_at: place the stack block at this address (regs stack arguments: the reconstruction's
+        arguments sit at the same absolute addresses as the original's)."""
         uc = self.uc
         self.stubs.reset()                                    # same model state for every run of a case
+        self.fault, self.external, self.stubbed_calls = None, [], 0   # no run inherits the last one's status
+        self.rep_addr, self.pending_branch = None, None
+        stack_top = STACK_LO + STACK_SIZE if stack_top is None else stack_top   # [capture-replay patch]
         code = bytearray()
-        code += b"\xDB\xE3"                                   # fninit
-        code += b"\xD9\x2D" + struct.pack("<I", CW_SLOT)      # fldcw [cw]
-        for k in reversed(range(len(st_in))):                 # st(n-1) first, st0 last
-            code += b"\xDD\x05" + struct.pack("<I", ST_IN + 8 * k)
+        if frstor is not None:                                # [capture-replay patch] replay x87 state
+            self.uc.mem_write(FRSTOR_SLOT, bytes(frstor))
+            code += b"\xDD\x25" + struct.pack("<I", FRSTOR_SLOT)   # frstor [image]
+        else:
+            code += b"\xDB\xE3"                                   # fninit
+            code += b"\xD9\x2D" + struct.pack("<I", CW_SLOT)      # fldcw [cw]
+            for k in reversed(range(len(st_in))):                 # st(n-1) first, st0 last
+                code += b"\xDD\x05" + struct.pack("<I", ST_IN + 8 * k)
         call_at = STUB + len(code)
         code += b"\xE8" + struct.pack("<i", target - (call_at + 5))
         self.return_pc, self.return_fp = call_at + 5, None
@@ -412,18 +509,18 @@ class Machine:
         code += b"\xE9" + struct.pack("<i", SENTINEL - (jmp_at + 5))
         uc.mem_write(STUB, bytes(code))
         uc.ctl_remove_cache(STUB, STUB + 0x300)   # up to eight raw x87 outputs
-        uc.mem_write(CW_SLOT, struct.pack("<H", self.fpucw))
+        uc.mem_write(CW_SLOT, struct.pack("<H", self.fpucw if fpucw_override is None else fpucw_override))   # [capture-replay patch]
         for k, v in enumerate(st_in):
             uc.mem_write(ST_IN + 8 * k, struct.pack("<d", v))
-        esp = STACK_LO + STACK_SIZE - 0x1000 - _align(len(stack), 16)
+        esp = stack_top - 0x1000 - _align(len(stack), 16) if esp_at is None else esp_at   # [capture-replay patch]
         if stack_noise is not None:
             # Vary undeclared caller-stack slots and uninitialised locals while
             # retaining the supplied arguments and the stub's return address.
-            lo = esp - PAGE
-            uc.mem_write(lo, stack_noise[: STACK_LO + STACK_SIZE - lo])
-            self.dirty.update(range(lo & ~(PAGE - 1), STACK_LO + STACK_SIZE, PAGE))
+            lo = esp - PAGE   # [capture-replay patch]
+            uc.mem_write(lo, stack_noise[: stack_top - lo])
+            self.dirty.update(range(lo & ~(PAGE - 1), stack_top, PAGE))
         uc.mem_write(esp, stack)
-        caller_stack_before = bytes(uc.mem_read(esp, STACK_LO + STACK_SIZE - esp))
+        caller_stack_before = bytes(uc.mem_read(esp, stack_top - esp))   # [capture-replay patch]
         for r in GPRS:
             uc.reg_write(GPR_ID[r], regs.get(r, CANARY[r]))
         uc.reg_write(X.UC_X86_REG_ESP, esp)
@@ -431,8 +528,8 @@ class Machine:
         self.trace_blocks, self.trace_branches = set(), set()
         self.pending_branch, self.insns = None, 0
         self.run_written = set()
-        self.dirty.update(range(esp & ~(PAGE - 1), STACK_LO + STACK_SIZE, PAGE))
-        res = RunResult(status="ok")
+        self.dirty.update(range(esp & ~(PAGE - 1), stack_top, PAGE))   # [capture-replay patch]
+        res = RunResult(status="ok", entry_esp=esp)
         try:
             uc.emu_start(STUB, SENTINEL, count=maxinsn)
         except UcError as e:
@@ -458,8 +555,8 @@ class Machine:
         res.stack_delta = res.esp - esp
         if self.return_fp is not None:
             res.st_depth, res.fpucw = self.return_fp
-        if esp <= res.esp <= STACK_LO + STACK_SIZE:
-            res.caller_stack = bytes(uc.mem_read(res.esp, STACK_LO + STACK_SIZE - res.esp))
+        if esp <= res.esp <= stack_top:   # [capture-replay patch]
+            res.caller_stack = bytes(uc.mem_read(res.esp, stack_top - res.esp))
             res.caller_stack_before = caller_stack_before[res.stack_delta:]
         if capture_flags:
             res.flags = struct.unpack("<I", bytes(uc.mem_read(FLAGS_SLOT, 4)))[0]
@@ -831,13 +928,32 @@ def _is_constant(addr: int) -> bool:
     return any(lo <= addr < hi for lo, hi in _CONSTANTS)
 
 
-def _exemption_entry(addr: int) -> dict:
-    path = Path(__file__).resolve().parent.parent / "specs" / "coverage_exempt.json"
+def obligation_entry(addr: int) -> dict:
+    """specs/coverage_obligations.json: paths only a game mode reaches (e.g. network play), computed
+    by tools/mode_obligations.py. Not dead code: left out of the coverage threshold but reported as
+    open on every verdict and accept."""
+    path = Path(__file__).resolve().parent.parent / "specs" / "coverage_obligations.json"
     if not path.exists():
         return {}
     entry = json.loads(path.read_text()).get(f"{addr:#010x}") or {}
     if entry and not str(entry.get("evidence", "")).strip():
-        raise ValueError(f"coverage exemption for {addr:#010x} has no evidence")
+        raise ValueError(f"coverage obligation for {addr:#010x} has no evidence")
+    return entry
+
+
+def _exemption_entry(addr: int) -> dict:
+    """Lead-proven dead paths (specs/coverage_exempt.json) plus the mode obligations: both leave the
+    coverage threshold; only the exemptions are claimed dead."""
+    path = Path(__file__).resolve().parent.parent / "specs" / "coverage_exempt.json"
+    entry = {}
+    if path.exists():
+        entry = json.loads(path.read_text()).get(f"{addr:#010x}") or {}
+        if entry and not str(entry.get("evidence", "")).strip():
+            raise ValueError(f"coverage exemption for {addr:#010x} has no evidence")
+    ob = obligation_entry(addr)
+    if ob:
+        entry = {**entry, "blocks": list(entry.get("blocks", [])) + list(ob.get("blocks", [])),
+                 "branches": list(entry.get("branches", [])) + list(ob.get("branches", []))}
     return entry
 
 
@@ -867,16 +983,23 @@ def _byte_ranges(addresses: set[int]) -> list[tuple[int, int]]:
     return out
 
 
+# Hand-written code (R1 asm core; R3 GP3-heritage Watcom-style C/asm): its callers may rely on
+# registers surviving a call, unlike VC6-compiled code (progress/regions.json).
+ASM_REGIONS = [(0x401000, 0x446160), (0x510000, 0x560000)]
+
+
 def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int, globals_info: list[int] | None = None,
                  cases: int | None = None, function_starts: set[int] | None = None,
-                 _wall: float | None = None) -> dict:
+                 _wall: float | None = None, original_only: bool = False) -> dict:
+    """original_only (gp4re work probe): run only the original on the spec's cases - validity,
+    invalid-input sites, hidden inputs, coverage - with no reconstruction run or comparison."""
     m = Machine(gp4, dll, fpucw=spec.fpucw if spec.fpucw is not None else fpucw)
     m.stubs.com.failures = spec.comfail
     from .config import oracle
     init_problems = m.run_init(list(oracle("init_calls")))
     if init_problems:
         return {"gate": "emu", "status": "fail", "reason": "initialization failed", "problems": init_problems}
-    if spec.emu_skip:
+    if spec.emu_skip and not original_only:
         # A runtime-only exception still runs the comparison on every case that never reaches
         # the unmodelled API: a mismatch (or hidden input) there fails the function; cases the
         # original cannot finish (external, fault, timeout) leave it pending the in-game check.
@@ -886,6 +1009,16 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
                              function_starts=function_starts, _wall=SKIP_PROBE_WALL)
         if probe.get("status") == "fail":
             return probe
+        # The skip explains only cases that stop at an unmodelled API. A probe case where the
+        # original itself faults or runs out of instructions means the spec's inputs are invalid,
+        # so nothing was compared on it: the skip must not turn that into accepted-runtime.
+        stuck = {k: v for k, v in (probe.get("invalid_reasons") or {}).items() if not k.startswith("external")}
+        if stuck:
+            return {"gate": "emu", "status": "fail",
+                    "reason": "emu=skip, but the original also faults or times out on probe cases the skip does not "
+                              f"explain ({stuck}; sites {probe.get('invalid_sites')}): fix the input domain so the "
+                              "original only stops at the unmodelled API",
+                    "probe": {k: probe.get(k) for k in ("passed", "invalid", "invalid_reasons", "invalid_sites")}}
         note = ({"note": "every probe case passed: the skip is unnecessary - remove it for a full T1 run"}
                 if probe.get("status") == "pass" else {})
         return {"gate": "emu", "status": "skipped", "reason": spec.emu_skip, **note,
@@ -915,11 +1048,28 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
             return {"gate": "emu", "status": "fail",
                     "reason": f"return type {spec.ret} compares only {NARROW_RET[spec.ret][1]}, but a caller of the "
                               f"original reads more of eax: declare i32/u32", "callers": violations[:6]}
+    if spec.conv != "regs":
+        # ecx/edx are not compared for compiled conventions (a compiled function may clobber them),
+        # so no hand-written caller may read them after the call: those callers rely on the original
+        # preserving (or producing) them, which only the regs convention checks.
+        from .retwidth import check as _retwidth
+        starts = sorted(function_starts or ())
+        import bisect
+        def _owner(va):
+            k = bisect.bisect_right(starts, va) - 1
+            return starts[k] if k >= 0 else None
+        for reg in ("ecx",) + (() if spec.ret == "i64" else ("edx",)):
+            violations, _ = _retwidth(gp4, rec.addr, 0, _owner, reg=reg, asm_only=ASM_REGIONS)
+            if violations:
+                return {"gate": "emu", "status": "fail",
+                        "reason": f"a hand-written caller of the original reads {reg} after the call, which a "
+                                  f"compiled {spec.conv} reconstruction may clobber: write it as regs and "
+                                  f"reproduce {reg}", "callers": violations[:6]}
     try:
         cov = target_coverage(gp4, rec.addr, function_starts)
     except (ValueError, SystemExit) as e:
         return {"gate": "emu", "status": "inconclusive", "reason": f"coverage unavailable: {e}"}
-    exempt = _coverage_exemptions(rec.addr) & cov.blocks
+    exempt = (_coverage_exemptions(rec.addr) | cov.traps) & cov.blocks
     if exempt:
         starts = sorted(cov.blocks)
         def _block_of(va):
@@ -1020,7 +1170,7 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
             g.constants = cov.constants
         flags = 0x202
         if spec.conv == "regs":
-            regs, st_in, desc = {}, [], {}
+            regs, st_in, desc, stack_vals = {}, [], {}, []
             for a in spec.args:
                 if a.t.kind == "rel":   # tied to an earlier register: ref + k*stride
                     kind, v = "int", (regs[a.t.ref] + g.rng.randint(int(a.t.lo), int(a.t.hi)) * a.t.stride) & 0xFFFFFFFF
@@ -1028,6 +1178,8 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
                     kind, v = g.value(a)
                 if a.reg.startswith("st"):
                     continue   # load the sorted contiguous stack below
+                elif a.reg.startswith("arg"):
+                    stack_vals.append((kind, v))
                 elif a.reg in FLAG_BITS:
                     flags = (flags & ~(1 << FLAG_BITS[a.reg])) | ((v & 1) << FLAG_BITS[a.reg])
                 else:
@@ -1037,7 +1189,7 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
                 kind, v = g.value(a)
                 st_in.append(float(v))
                 desc[a.reg] = v
-            stack_o = b""
+            stack_o = _push(stack_vals)
         else:
             vals = [g.value(a) for a in spec.args]
             desc = {f"arg{k}": (hex(v) if kind == "int" else v) for k, (kind, v) in enumerate(vals)}
@@ -1155,6 +1307,9 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
                 if dependencies:
                     return _fail(rec, i, desc, f"hidden input {label}: " + "; ".join(dependencies[:8]), passed, invalid)
             ni_checked += 1
+        if original_only:
+            passed += 1
+            continue
 
         # ---- reconstruction
         m.reset()
@@ -1172,8 +1327,10 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
             struct.pack_into("<II", block, 0x108, (1 << len(st_in)) - 1, 0)   # st_xin_mask, st_xout_mask
             m.uc.mem_write(REGS_ADDR, bytes(block))
             m.dirty.add(REGS_ADDR & ~(PAGE - 1))
-            recon = m.call(rec.impl, regs={}, stack=struct.pack("<I", REGS_ADDR), st_in=[], n_st_out=0,
-                           capture_flags=False, maxinsn=spec.maxinsn * 16, input_flags=flags)
+            # __cdecl(gp4::Regs*, arg0, ...): the arguments at the original's addresses, Regs* below them
+            recon = m.call(rec.impl, regs={}, stack=struct.pack("<I", REGS_ADDR) + stack_o, st_in=[], n_st_out=0,
+                           capture_flags=False, maxinsn=spec.maxinsn * 16, input_flags=flags,
+                           esp_at=orig.entry_esp - 4 if stack_o else None)
             out_block = bytes(m.uc.mem_read(REGS_ADDR, REGS_SIZE))
         else:
             recon = m.call(rec.impl, regs=regs, stack=stack_o, st_in=[], n_st_out=n_st_out,
@@ -1238,7 +1395,13 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
             for r in ("ebx", "esi", "edi", "ebp"):
                 if orig.regs[r] != recon.regs[r]:
                     problems.append(f"callee-saved {r}: original {orig.regs[r]:#010x} vs reconstruction {recon.regs[r]:#010x}")
-        if orig.stack_delta != recon.stack_delta:
+        if spec.conv == "regs" and (stack_o or spec.pop):
+            if orig.stack_delta != spec.pop:
+                problems.append(f"stack balance: the original pops {orig.stack_delta} bytes but the spec declares "
+                                f"pop={spec.pop}")
+            if recon.stack_delta != 0:
+                problems.append(f"stack balance: the reconstruction must be __cdecl (ESP delta {recon.stack_delta})")
+        elif orig.stack_delta != recon.stack_delta:
             problems.append(f"stack balance: original ESP delta {orig.stack_delta} vs reconstruction {recon.stack_delta}")
         if spec.conv == "regs":
             # The C wrapper has one extra stack argument below the original's
@@ -1261,6 +1424,8 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
     status = "pass" if passed and invalid == 0 and coverage_ok() and ni_checked >= min(ni_target, passed) else "inconclusive"
     if passed == 0:
         status = "inconclusive"
+    if original_only:
+        status = "probe"
     unvaried = _byte_ranges(m.data_reads - varied)
     if unvaried:
         total = sum(n for _, n in unvaried)
@@ -1283,7 +1448,9 @@ def differential(gp4: Binary, dll: Binary, rec: Impl, spec: Spec, *, fpucw: int,
             "invalid_reasons": invalid_reasons, "invalid_sites": invalid_sites, "warnings": sorted(warnings), "fs_ok": m.fs_ok,
             "unvaried_inputs": [[hex(a), n] for a, n in unvaried],
             **({"import_models": import_models} if import_models else {}),
-            **({"reason": "insufficient target-body coverage"} if not coverage_ok() else {})}
+            **({"reason": "insufficient target-body coverage"} if not coverage_ok() else {}),
+            "_seen": {"blocks": sorted(seen_blocks & cov.blocks), "branches": sorted(seen_branches),
+                      "n_blocks": len(cov.blocks), "n_points": n_points}}
 
 
 def _ni_problems(base: RunResult, variant: RunResult, spec: Spec, entry: dict, ventry: dict,

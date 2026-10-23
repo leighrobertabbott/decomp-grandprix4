@@ -37,9 +37,9 @@ void __cdecl FUN_00546a8c(gp4::Regs* r) {
         const uint32_t entry = scaled + 0x00546ad4u;
         c.eflags = gp4::flags::merge(c.eflags, gp4::flags::add32(scaled, 0x00546ad4u));
         c.eax = entry;
-        gp4::call_regs(*reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(entry)), c);
+        gp4::call_regs(GP4_GLOBAL(uint32_t, entry), c);
     }
 
     *r = c;
 }
-GP4_IMPL(0x00546a8c, FUN_00546a8c, "regs(ebx:u32, ecx:u32, edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=fuzz:i32+layout=drv_005117d3+tabs_0043ced2+trk_007ad894+order_00675958+time_0040ed93+circ_007c3ae8+case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70; emu=skip:win32 PeekMessageA")
+GP4_IMPL(0x00546a8c, FUN_00546a8c, "regs(ebx:u32, ecx:u32, edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=layout=drv_005117d3+tabs_0043ced2+trk_007ad894+order_00675958+time_0040ed93+circ_007c3ae8+case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70; emu=skip:win32 PeekMessageA")

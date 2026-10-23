@@ -276,6 +276,8 @@ def try_candidate(con, addr: int, file: str, agent: str, cap: int, record: bool 
     prev = con.execute("SELECT id, file FROM attempts WHERE addr=? AND src_sha=?", (addr, src_sha)).fetchone()
     if prev and record and not rerun:
         return {"overall": "refused", "why": f"byte-identical to an earlier attempt ({prev['file']}); change something"}
+    replay = verify._REPLAY_OVERRIDE             # the CLI's --replay sessions, recorded with the attempt
+    fp = verify.fingerprint(cand, replay=replay)  # taken before the run: what this verdict is about
     res = verify.run(addr, candidate=cand, agent=agent)
     # lint (annotation/spec syntax) and build failures are mechanical: they do not use up the cap
     counted = not any(g["gate"] in ("lint", "build") and g["status"] == "fail" for g in res["gates"])
@@ -295,34 +297,102 @@ def try_candidate(con, addr: int, file: str, agent: str, cap: int, record: bool 
             con.execute("INSERT INTO attempts(addr, agent, ts, file, src_sha, code_sha, verdict, summary) "
                         "VALUES(?,?,?,?,?,?,?,?)",
                         (addr, agent, time.time(), _rel(cand), src_sha, res.get("code_sha"), verdict,
-                         json.dumps({"why": res["why"], "gates": _brief(res)})))
+                         json.dumps({"why": res["why"], "gates": _brief(res), "fp": fp, "name": res.get("name"),
+                                     **({"replay": replay} if replay else {})})))
             if counted:
                 con.execute("UPDATE ledger SET attempts=attempts+1, updated=? WHERE addr=?", (time.time(), addr))
     return res
 
 
 def accept(con, addr: int, file: str, agent: str) -> dict:
+    """Commit a passing candidate. A passing try of these exact bytes whose fingerprint (gates,
+    headers, runtime, specs, config) still matches is reused; anything else is verified again."""
     cand = _cand_path(addr, file)
-    res = verify.run(addr, candidate=cand, agent=agent)
-    res["why"] = _why(res)
-    if res["overall"] not in ("pass", "pass-pending-runtime"):
-        return {"accepted": False, **res}
+    if not cand.exists():
+        return {"accepted": False, "overall": "error", "why": f"{file} does not exist"}
+    src_sha = hashlib.sha1(cand.read_bytes()).hexdigest()[:16]
+    # the NEWEST try of these bytes decides: a pass later contradicted (e.g. by a replay mismatch) is no pass
+    prev = con.execute("SELECT verdict, summary, code_sha FROM attempts WHERE addr=? AND src_sha=? "
+                       "AND verdict != 'build-failed' ORDER BY id DESC LIMIT 1", (addr, src_sha)).fetchone()
+    s = json.loads(prev["summary"] or "{}") if prev else {}
+    if prev and prev["verdict"] not in ("pass", "pass-pending-runtime"):
+        return {"accepted": False, "addr": f"0x{addr:08x}", "overall": "refused",
+                "why": f"the newest try of these bytes ended {prev['verdict']}: {s.get('why', '')}"}
+    replay = s.get("replay", "")                # re-verify on the same replay sessions as that try
+    if prev and s.get("fp") == verify.fingerprint(cand, replay=replay):
+        res = {"addr": f"0x{addr:08x}", "overall": prev["verdict"], "gates": [], "brief": s["gates"],
+               "name": s.get("name"), "reused": True, "code_sha": prev["code_sha"],
+               **({"replay": replay} if replay else {})}
+    else:
+        res = verify.run(addr, candidate=cand, agent=agent, replay=replay)
+        res["why"] = _why(res)
+        if res["overall"] not in ("pass", "pass-pending-runtime"):
+            return {"accepted": False, **res}
+    return commit(con, addr, cand, res, agent)
+
+
+def commit(con, addr: int, cand: Path, res: dict, agent: str) -> dict:
+    """Write src/ and the ledger for a verified pass (res: a passing verify.run result, or a reused
+    one carrying 'brief'). The whole set must still link with the new source in it."""
+    veto = replay_veto(con, addr, cand, res)
+    if veto:
+        return {"accepted": False, "addr": f"0x{addr:08x}", "overall": "refused", "gates": [], "why": veto}
+    b = verify.full_link(REPO, addr, cand, agent)
+    if b["status"] != "pass":
+        return {"accepted": False, "addr": f"0x{addr:08x}", "overall": "fail", "gates": [b],
+                "why": f"the whole reconstruction set no longer links with this source: {b.get('log', '')[-800:]}"}
     l = con.execute("SELECT track FROM ledger WHERE addr=?", (addr,)).fetchone()
     dest = REPO / "src" / "gp4" / l["track"] / f"{addr:08x}"[:4] / f"{addr:08x}.cpp"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    for old in verify.msvc.sources(REPO):           # one home per function
-        if old.resolve() != dest.resolve() and verify.impl_pattern(addr).search(old.read_text(errors="replace")):
+    for old in verify.accepted_source(REPO, addr):  # one home per function (e.g. a track change)
+        if old.resolve() != dest.resolve():
             old.unlink()
     shutil.copyfile(cand, dest)
     state = dbm.ACCEPTED if res["overall"] == "pass" else dbm.ACCEPTED_RT
+    brief = dict(res.get("brief") or _brief(res))
+    if res.get("replay"):
+        brief["replay"] = res["replay"]          # regress and re-verifies repeat the same replay gates
     with dbm.tx(con):
         con.execute("UPDATE ledger SET state=?, owner=?, lease_until=NULL, src=?, best=?, why=NULL, needs=NULL, "
                     "updated=? WHERE addr=?",
-                    (state, agent, _rel(dest), json.dumps(_brief(res)), time.time(), addr))
+                    (state, agent, _rel(dest), json.dumps(brief), time.time(), addr))
         if res.get("name") and not re.fullmatch(r"FUN_[0-9a-fA-F]{8}", res["name"]):
             _propose_name(con, addr, res["name"], None, agent, "name used by the accepted reconstruction", "func")
-        dbm.log_event(con, addr, agent, "accept", {"state": state, "src": _rel(dest)})
+        dbm.log_event(con, addr, agent, "accept", {"state": state, "src": _rel(dest),
+                                                   **({"reused_try": True} if res.get("reused") else {})})
     return {"accepted": True, "state": state, "dest": _rel(dest), **res}
+
+
+_REPLAY_SESSION = re.compile(r"replay case ([A-Za-z0-9_.-]+)/")
+
+
+def replay_veto(con, addr: int, cand: Path, res: dict) -> str | None:
+    """Why this pass may not be committed, or None. A real game state on which these bytes - or any
+    source compiling to the same code - once MISMATCHED is a counterexample: a later pass counts only
+    if it ran on that session too and under different tooling (a fixed oracle could explain a false
+    mismatch). A pass that left the session out, or merely changed comments, does not."""
+    src_sha = hashlib.sha1(cand.read_bytes()).hexdigest()[:16]
+    code = res.get("code_sha")
+    now = set(filter(None, (res.get("replay") or "").split("+")))
+    fp_now = verify.fingerprint(cand, replay=res.get("replay") or "")
+    rows = con.execute("SELECT id, file, summary FROM attempts WHERE addr=? AND (src_sha=? OR (code_sha IS NOT NULL "
+                       "AND code_sha=?)) ORDER BY id", (addr, src_sha, code or "")).fetchall()
+    for r in rows:
+        try:
+            s = json.loads(r["summary"] or "{}")
+        except ValueError:
+            continue
+        text = " ".join([s.get("why") or "", str(((s.get("gates") or {}).get("emu") or {}).get("reason") or "")])
+        hit = _REPLAY_SESSION.search(text)
+        if not hit or "replay case" not in text:
+            continue
+        failed_on = {hit.group(1)} | set(filter(None, (s.get("replay") or "").split("+")))
+        if not failed_on <= now:
+            return (f"attempt {r['id']} ({r['file']}) of the same code mismatched on real states of session(s) "
+                    f"{'+'.join(sorted(failed_on))}: try again with --replay {'+'.join(sorted(failed_on | now))}")
+        if s.get("fp") == fp_now:
+            return f"attempt {r['id']} ({r['file']}) mismatched under the same tooling and sessions: no pass to commit"
+    return None
 
 
 def defer(con, addr: int, agent: str, why: str, needs: str | None) -> None:
@@ -344,7 +414,9 @@ def _brief(res: dict) -> dict:
     for g in res.get("gates", []):
         k = g["gate"]
         if k == "emu":
-            out[k] = {x: g.get(x) for x in ("status", "passed", "invalid", "cases", "mismatch", "reason", "coverage", "non_interference") if g.get(x) is not None}
+            out[k] = {x: g.get(x) for x in ("status", "passed", "invalid", "cases", "mismatch", "reason", "coverage",
+                                             "non_interference", "tier", "replay_cases", "replay_passed",
+                                             "union_coverage", "note", "obligations") if g.get(x) is not None}
         elif k == "shape":
             out[k] = {"tier": g.get("tier"), "missing_callees": g.get("missing_callees"),
                       "extra_callees": g.get("extra_callees"), "globals_jaccard": g.get("globals_jaccard")}
@@ -406,6 +478,12 @@ def render_verdict(res: dict) -> str:
             coverage = g.get("coverage")
             if coverage:
                 L.append(f"       coverage: {coverage}")
+            if g.get("tier") == "T1r":
+                L.append(f"       {g.get('note')}")
+            if g.get("obligations"):
+                ob = g["obligations"]
+                L.append(f"       open obligation: {ob['label']} paths ({ob['blocks']} blocks, {ob['branches']} directions) "
+                         f"are not verified (specs/coverage_obligations.json)")
             for w in g.get("warnings", []):
                 L.append(f"       warning: {w}")
         elif k == "build" and s == "fail":

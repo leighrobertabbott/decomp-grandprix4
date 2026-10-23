@@ -30,4 +30,5 @@ int32_t __fastcall FUN_005b1c50(Unknown_005b1c50* self, void* /*edx*/, int32_t i
     *result = static_cast<int16_t>(out2 - 1);
     return static_cast<int32_t>(regs.eax);
 }
-GP4_IMPL(0x005b1c50, FUN_005b1c50, "thiscall(ptr[0x20]:{0xc:nptr[0x40]:{0:ptr[0x20]:{8:u32{=0x005bc1f0}}}}, i32, ptr[8]:bytes) -> i32")
+GP4_IMPL(0x005b1c50, FUN_005b1c50, "thiscall(ptr[0x20]:{0xc:nptr[0x18]:{0:u32{=0x005f9a10}, 4:u16[0..8], 6:u16[0..8], 8:ptr[0x40]:bytes, 0xc:ptr[0x20]:bytes}}, i32{=0,1,2,3,4,5,6,7,8,9,-1,0x10001,0x20003}, ptr[8]:bytes) -> i32")
+

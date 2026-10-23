@@ -25,12 +25,21 @@ Handled = accepted or deferred. Do not stop before N unless claim prints
    disassembly, and the nearest accepted function in the same region.
 2. An attempt is ONE message with two tool calls, in this order:
    - Write `build/scratch/<ADDR>/vK.cpp` (K = 1, 2, ...; a new file every time)
-   - Bash `GP4RE_AGENT=<ID> python -m gp4re work try <ADDR> build/scratch/<ADDR>/vK.cpp --cap <CAP> && GP4RE_AGENT=<ID> python -m gp4re work accept <ADDR> build/scratch/<ADDR>/vK.cpp`
+   - Bash `GP4RE_AGENT=<ID> python -m gp4re work try <ADDR> build/scratch/<ADDR>/vK.cpp --cap <CAP> --accept`
 
-   ALWAYS chain accept with `&&`: a function counts only when accept prints
-   `ACCEPTED`. With several claims, put their attempts in the same message.
+   ALWAYS pass `--accept`: a pass is committed at once (no second
+   verification) and a function counts only when the output says `ACCEPTED`.
+   With several claims, put their attempts in the same message.
    `BUILD FAILED` is not counted: fix it. `REFUSED` means the file is identical
    to an earlier one.
+
+   Before spending attempts on a spec whose generated inputs might not suit the
+   ORIGINAL (pointers, counts, layouts), probe it - free, not recorded, not
+   counted: `python -m gp4re work probe <ADDR> build/scratch/<ADDR>/vK.cpp`.
+   It runs only the original on the spec's cases and prints how many are
+   valid, where the invalid ones stopped (fault/timeout sites: the callee or
+   pointer to bound), hidden inputs and the coverage reached. Iterate the spec
+   with probe until the cases are valid and the coverage is met, then `try`.
 3. NO MATCH: write one line naming the difference you target ("case 3: the
    original stores the cosine at +0x30, mine at +0x28"), then the next
    version, changing one thing. "same compiled code as ..." means that change
@@ -66,10 +75,13 @@ Exactly one `// FUNCTION:` line and one `GP4_IMPL` (for your address). Small
 declare the return (`i32`/`u32`, or `u8`/`u16`) and return that value. `setcc`/`cmovcc` count
 for coverage like branches: both outcomes must occur, so draw compared operands from a shared
 value set (`ptr[N]:{0x18:i32{=0,1,-1,2}}, i32{=0,1,-1,2}`) when they are otherwise never equal.
-Known gap (defer at once with `--needs "regs stack args"`, do not burn attempts): a routine
-that takes STACK arguments (`ret N`) AND must leave caller register bits (an al/ax-only result
-whose callers read eax, so `u8`/`u16` are refused) or return an 80-bit st0 (sqrt/log of a stack
-float; a compiled `double` return is rounded) - `regs` cannot read or pop stack arguments yet.
+A routine that takes STACK arguments (`ret N`) AND must leave caller register bits (an
+al/ax-only result whose callers read eax, a stdcall routine that saves/restores eax, an 80-bit
+st0 result) is a `regs` routine with stack arguments: name them `arg0`, `arg1`, ... (the dwords
+at [esp+4], [esp+8], ...; int, ptr or f32) and declare what it pops with `pop=<bytes>`:
+`regs(eax:u32, arg0:i32, arg1:ptr[0x20]) -> (eax); pop=8`. Write
+`void __cdecl Name(gp4::Regs* r, int32_t arg0, void* arg1)` (always __cdecl: the adapter does
+the `ret N`). Undeclared registers are still compared, so restore what the original preserves.
 A `bool`/`char` result in al only (`setne al; ret`, `mov al, 1`) is spec return `u8` (or `i8`),
 a `short` in ax is `u16`/`i16`: only those bits are compared, and the gate checks every direct
 caller of the original - if one reads more of eax (`test eax, eax`, `push eax`) it fails and you
@@ -140,7 +152,36 @@ suggestion is provisional: a routine returning flags may need `regs`.
   (0x5da8f7) before every case, so sprintf %f/%g/%e work.
   (gp4re/stubs.py): no skip for those; the original's and your call sequence and
   arguments must match exactly (strings and written file data by content). For any
-  other API add `; emu=skip:win32 <Api>` to the spec (accepted pending an in-game check).
+  other API add `; emu=skip:win32 <Api>` to the spec (accepted pending an in-game check);
+  paths that reach several unmodelled APIs name them all: `emu=skip:win32 EndPage+PeekMessageA`
+  (each must be an import the original's call graph reaches). A skip explains only cases that
+  stop AT the API: if the original faults or times out on any probe case, the try fails - fix
+  the input domain (`work probe` shows the fault sites). Never pin inputs just to route every
+  case into the API: give the non-API paths valid inputs so they are compared.
+  Front-end (R3) callers of the message box 0x53c8c8 reach full T1 without any skip: gfields
+  `0x00a562e9:u8{=0}` (takes the box path, not the pump) plus a text table
+  (`layout=script_all_00835846`, or `0x00835846*0x400/4:ptr[64]:layout=msgtxt_00536920`) and
+  `0x00b2cefc:u32{=0,1}, 0x00b2cf04:u32{=0,0x1234}` (accepted 0x5356ef, 0x533730). If a
+  `build/scratch/<addr>/vold.cpp` exists, it is an earlier accepted body whose spec let the
+  original fault: start from it and fix the domain.
+- **Real game states (replay).** For simulation functions whose original cannot run on invented
+  inputs, real states captured in the running game are available: session `c3h` holds 12
+  full sim-step snapshots (registers, x87, stack, all game data and heap); `c4` holds 49
+  Sim_Tick (0x40f943) snapshots of a race with a pit stop, crashes and an instant replay, plus
+  session setup (0x523060, Session_Start 0x4084e4) and the track-build tree (0x40ce15,
+  0x40ce6e, 0x51b74c, ...). Any function called inside a captured one gets its real entry
+  states derived from them automatically (`--replay c3h+c4`). Heavy routines need
+  `maxinsn=` sized for the real data (a track-build call can take 80M instructions).
+  `derive=<n>` raises the derived-state limit (default 400); `forward=<ticks>:<every>` also
+  runs a captured tick forward and takes entries every k-th tick - those add coverage only.
+  `python -m gp4re work probe <ADDR> <file> --replay c3h` shows how the ORIGINAL behaves on those
+  states (valid count, coverage); `work try ... --replay c3h --accept` runs your generated cases
+  AND the real states. A function passes as tier T1r when every replay case is valid and
+  bit-exact (at least 8), no case mismatches anywhere, and the coverage of the valid generated
+  cases plus the replay cases together meets the normal thresholds - so generated cases the
+  original cannot run no longer block you, but your spec should still cover the paths the real
+  states miss. Renderer, sound and force-feedback bridges are stubbed in replay (they return at
+  once in both runs); everything else runs for real. Replays take minutes: probe first.
 - **Reconstruct, do not defer as "compiler artefacts":** scalar/vector deleting destructors
   (they hold the inlined destructor body: GP4's own cleanup) and static-initialiser wrappers
   (`ctor; atexit(dtor)` for a global object, like the accepted 0x493920). Only excluded
@@ -153,6 +194,12 @@ suggestion is provisional: a routine returning flags may need `regs`.
   `--needs "register start X (shared body)"` instead of writing X's code inline. Inlined shared
   bodies are reverted once the lead registers the start (2026-10-22: 0x45ef30, 0x4cadd0,
   0x5bcbf0, 0x5c3a90). If X is already a start, call it: `gp4::thiscall_<X, R>(self, ...)`.
+- **A hidden input is declared, never hidden.** When the gate reports `hidden input <reg>` (the
+  original's outputs move when an undeclared register, flag or stack slot changes), that value IS
+  an input: declare it (a `regs` spec, or `fastcall` for edx) so the cases vary it. Never make the
+  report go away by choosing a test vtable target or callee that ignores the value: the real target
+  may use it, and the reconstruction's handling of it would only ever be tested on one canary.
+  Test vtable targets should observe their arguments (store them), not discard them.
 - A known function start the original uses as a plain operand (`mov esi, 0x549dcc`,
   a handler address pushed as an argument) may appear in your code the same way:
   the shape gate accepts it - do not hide it behind arithmetic.

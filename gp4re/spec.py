@@ -90,7 +90,17 @@ class Spec:
     seed: int = 0
     gfields: list = field(default_factory=list)   # [(addr, count, stride, ArgType)] from gfields={...}
     comfail: object = True                        # True, False (comfail=off) or the set of methods that always succeed
+    pop: int = 0                                  # regs: bytes of stack arguments the routine pops (ret N)
     raw: str = ""
+    replay: str = ""                              # [capture-replay patch] replay=<session>[+...]
+    derive: int = 0                               # replay: derived entry states per session (0 = capture.DERIVE_MAX)
+    replay_maxinsn: int = 0                       # replay: instruction budget per run on real states (0 = maxinsn)
+    forward: tuple = (1, 1)                       # replay: (ticks, every) the parent runs forward when deriving
+
+    @property
+    def stack_args(self) -> list[Arg]:
+        """regs convention: arg0, arg1, ... are the dwords at [esp+4], [esp+8], ... on entry."""
+        return [a for a in self.args if a.reg and a.reg.startswith("arg")]
 
     @property
     def st_inputs(self) -> list[Arg]:
@@ -200,13 +210,13 @@ def struct_fill(fill: str) -> tuple[str, list[tuple[int, int, int, ArgType]]]:
         if part in ("*bytes", "*zero"):
             background = part[1:]
             continue
-        m = re.fullmatch(r"(0x[0-9a-fA-F]+|\d+)(?:\*(\d+)(?:/(0x[0-9a-fA-F]+|\d+))?)?\s*:\s*(.+)", part, re.S)
+        m = re.fullmatch(r"(0x[0-9a-fA-F]+|\d+)(?:\*(0x[0-9a-fA-F]+|\d+)(?:/(0x[0-9a-fA-F]+|\d+))?)?\s*:\s*(.+)", part, re.S)
         if not m:
             raise SpecError(f"bad inline field {part!r} (off[*count[/stride]]:type)")
         t = _type(m.group(4))
         if t.kind == "rel":
             raise SpecError("rel[...] is for registers, not buffer fields")
-        count = int(m.group(2) or 1)
+        count = int(m.group(2), 0) if m.group(2) else 1
         stride = int(m.group(3), 0) if m.group(3) else _width(t)
         if not 1 <= count <= 4096 or stride < _width(t):
             raise SpecError(f"inline field {part!r}: count 1..4096 and stride >= its width")
@@ -230,6 +240,14 @@ def parse(text: str) -> Spec:
         if conv == "regs":
             reg, _, t = a.partition(":")
             reg = reg.strip()
+            if re.fullmatch(r"arg\d+", reg):        # a stack argument at [esp+4+4k]
+                if reg != f"arg{sum(1 for x in args if x.reg.startswith('arg'))}":
+                    raise SpecError("regs stack arguments are named arg0, arg1, ... in order")
+                arg_type = _type(t)
+                if arg_type.kind in ("f64", "rel"):
+                    raise SpecError(f"{reg}: a regs stack argument is one dword (int, ptr or f32)")
+                args.append(Arg(arg_type, reg))
+                continue
             if reg not in GPRS and reg not in FLAG_BITS and not re.fullmatch(r"st[0-7]", reg):
                 raise SpecError(f"bad register {reg!r}")
             arg_type = _type(t)
@@ -289,12 +307,36 @@ def parse(text: str) -> Spec:
             spec.emu_skip = v.partition(":")[2] or "unspecified"
         elif k == "maxinsn":
             spec.maxinsn = int(v)
+        elif k == "replay_maxinsn":
+            spec.replay_maxinsn = int(v)
+            if not 0 < spec.replay_maxinsn <= 4_000_000_000:
+                raise SpecError("replay_maxinsn=<n> must be 1..4000000000")
         elif k == "wall":
             spec.wall = int(v)
             if not 0 < spec.wall <= 3600:
                 raise SpecError("wall=<seconds> must be 1..3600")
         elif k == "seed":
             spec.seed = int(v)
+        elif k == "replay":                        # [capture-replay patch]
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+(\+[A-Za-z0-9_.-]+)*", v):
+                raise SpecError("replay=<session>[+<session>...] names capture session directories")
+            spec.replay = v
+        elif k == "forward":
+            t, _, e = v.partition(":")
+            try:
+                spec.forward = (int(t), int(e or 1))
+            except ValueError:
+                raise SpecError("forward=<ticks>[:<every>] takes integers")
+            if not (1 <= spec.forward[0] <= 3000 and 1 <= spec.forward[1] <= spec.forward[0]):
+                raise SpecError("forward=<ticks>:<every> needs 1 <= ticks <= 3000 and 1 <= every <= ticks")
+        elif k == "derive":
+            spec.derive = int(v)
+            if not 1 <= spec.derive <= 20000:
+                raise SpecError("derive=<n> (derived replay states per session) must be 1..20000")
+        elif k == "pop":
+            spec.pop = int(v, 0)
+            if conv != "regs" or not 0 <= spec.pop <= 0x400 or spec.pop % 4:
+                raise SpecError("pop=<bytes> (a multiple of 4, at most 0x400) is for the regs convention")
         elif k == "comfail":
             if v == "on":
                 spec.comfail = True

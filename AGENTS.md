@@ -8,6 +8,17 @@ working here. `CLAUDE.md` only points here.
 function by function, starting with the simulation core - then lift that into a
 standalone library (`libgp4sim`).
 
+**Definition of done (the user's, 2026-10-22):**
+1. Every function of GP4's own code - core, legacy, renderer and mixed - is readable C++ proven
+   identical. Only third-party libraries (Visual C++ runtime, D3DX8, zlib, libpng) are left out.
+2. It is code a person can work with: real names, structures (`CarRecord`, `TrackSegment`, ...)
+   instead of raw offsets, normal function signatures, named variables instead of reads at original
+   memory addresses. This naming/structure pass matters as much as the decompiling.
+3. It builds into a standalone exe: the data tables extracted, the real VC++ runtime, D3DX8, zlib
+   and libpng linked in; art and sound still come from the user's install.
+Current order: the simulation first (goal `sim`, verified on real game states captured by the
+in-game hook), then the rest.
+
 ## Map
 
 | Path | What | Who writes |
@@ -41,10 +52,15 @@ standalone library (`libgp4sim`).
 ```
 python -m gp4re work claim --count 2 --max-size 48 --context   # atomic, leased 2h
 python -m gp4re work show 0x00401d80                           # context packet
-python -m gp4re work try 0x00401d80 build/scratch/00401d80/v1.cpp && \
-python -m gp4re work accept 0x00401d80 build/scratch/00401d80/v1.cpp
+python -m gp4re work probe 0x00401d80 build/scratch/00401d80/v1.cpp        # original only: are the cases valid?
+python -m gp4re work try 0x00401d80 build/scratch/00401d80/v1.cpp --accept  # verify; commit a pass
 python -m gp4re work defer 0x00401da2 "needs body layout" --needs "layout of the edx block"
 ```
+
+A try links only the runtime and the candidate (reconstructions call each other through original
+addresses); the commit links the whole set once. A standalone `work accept` reuses a passing try
+whose fingerprint (candidate, gp4re, headers, runtime, specs, config) is unchanged. `regress`
+builds once and runs the gates in a process pool (`--jobs`).
 
 Gates on every try (all must pass): **lint** (annotation + one `GP4_IMPL`,
 banned constructs) -> **build** (MSVC x86, `/arch:IA32` x87) -> **shape**

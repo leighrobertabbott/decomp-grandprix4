@@ -67,4 +67,4 @@ void __cdecl FUN_0053f265(gp4::Regs* r) {
     }
     *r = c;
 }
-GP4_IMPL(0x0053f265, FUN_0053f265, "regs(edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=fuzz:i32+layout=case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70; gfields={0x007ab1a4*192/4:u32, 0x007ab4a4:u8[0..11], 0x008485a6:ptr[0x40]:{*bytes, 0:ptr[0x40]:{*bytes, 0:ptr[0x40]:{*bytes, 0:ptr[0x40]:bytes}}}}; emu=skip:win32 PeekMessageA")
+GP4_IMPL(0x0053f265, FUN_0053f265, "regs(edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=layout=case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70+slots_007ab1a4; emu=skip:win32 PeekMessageA")

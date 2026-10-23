@@ -1,0 +1,37 @@
+{
+ "_doc": "Paths only a game mode reaches (not dead code): left out of the coverage threshold, listed as open on every verdict and accept. Computed by tools/mode_obligations.py.",
+ "0x004362cd": {
+  "label": "network play",
+  "blocks": [
+   "0x004362ef",
+   "0x004362fa",
+   "0x0043632c",
+   "0x00436346",
+   "0x0043635c",
+   "0x00436361",
+   "0x0043636a",
+   "0x0043639f",
+   "0x00436432",
+   "0x00436448"
+  ],
+  "branches": [
+   "0x004362ed:fallthrough",
+   "0x0043632a:fallthrough",
+   "0x0043639d:fallthrough",
+   "0x00436430:fallthrough",
+   "0x00436446:fallthrough"
+  ],
+  "evidence": "reachable only when byte [0x7ab020] == 2 (network play): every block listed is unreachable from the entry with the 5 tests of that byte held at not-equal, and each listed direction is the equal side of such a test (tools/mode_obligations.py)"
+ },
+ "0x004084e4": {
+  "label": "network play",
+  "blocks": [
+   "0x00408518",
+   "0x0040852d"
+  ],
+  "branches": [
+   "0x00408516:fallthrough"
+  ],
+  "evidence": "reachable only when byte [0x7aafd4] != 0 (network play): every block listed is unreachable from the entry with the 1 tests of that byte held at the other value, and each listed direction is the mode side of such a test (tools/mode_obligations.py). [0x7aafd4] is a copy of [0x7aafd3] taken at session setup (0x5124cc, 0x53257c, 0x5350d6); [0x7aafd3] is set to 0xff only by 0x53541d after a successful network connect (0x506d10) and cleared by 0x5072f0, which releases the DirectPlay interface [0xb1bb4c]; the gated path calls 0x44530e (0x4453bc/0x444c1c/0x4453d1/0x4452a0, the link-session setup)"
+ }
+}

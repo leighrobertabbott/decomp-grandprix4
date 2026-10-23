@@ -139,5 +139,68 @@
    "af"
   ],
   "evidence": "When esi != 0 the flags at the ret come from the compiled callee 0x49eeb0 (called inside pushal/popal, which do not write flags), whose last flag writer is 'add esp,0xc' (0x49ef61/0x49ef74), so PF/AF depend on the stack address (gp4::call_regs runs it on a different stack). tools/flag_live.py 0x51fb25: 0 live reads, 1 dead path. Found when the GetLastError skip was removed (lead check 2026-10-22)."
+ },
+ "0x005301ff": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "Menu item handler referenced only as the handler field (+0x16) of static item records (0x843949); its last flag writer is 'add esp,0x40' at the end of the compiled callee 0x5012f0, so PF/AF depend on the stack address. Every handler dispatch site ('call [reg+0x16]' / 'call [reg+0x1a]', all in R3: 0x53cb60, 0x53d233, 0x53d2e8, 0x53d567, 0x53db2f, 0x53dc81, 0x53eb77) writes the flags before any flag read (lead scan 2026-10-20, as 0x005297ba); tools/flag_live.py finds no other reference (lead 2026-10-22, s10/s11)."
+ },
+ "0x0053021b": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "Menu item handler referenced only as the handler field (+0x16) of static item records (0x843973); its last flag writer is 'add esp,0x40' at the end of the compiled callee 0x5012f0, so PF/AF depend on the stack address. Every handler dispatch site ('call [reg+0x16]' / 'call [reg+0x1a]', all in R3: 0x53cb60, 0x53d233, 0x53d2e8, 0x53d567, 0x53db2f, 0x53dc81, 0x53eb77) writes the flags before any flag read (lead scan 2026-10-20, as 0x005297ba); tools/flag_live.py finds no other reference (lead 2026-10-22, s10/s11)."
+ },
+ "0x00530237": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "Menu item handler referenced only as the handler field (+0x16) of static item records (0x84399d, 0x8439c7); its last flag writer is 'add esp,0x40' at the end of the compiled callee 0x5012f0, so PF/AF depend on the stack address. Every handler dispatch site ('call [reg+0x16]' / 'call [reg+0x1a]', all in R3: 0x53cb60, 0x53d233, 0x53d2e8, 0x53d567, 0x53db2f, 0x53dc81, 0x53eb77) writes the flags before any flag read (lead scan 2026-10-20, as 0x005297ba); tools/flag_live.py finds no other reference (lead 2026-10-22, s10/s11)."
+ },
+ "0x0051784d": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "pushal wrapper over the 2-D overlay gate 0x51d25e; with [0x7ad869]!=0 the chain 0x51d26d -> 0x4a96a0 ends in compiled 'add esp,0x28', so PF/AF depend on the stack address. tools/flag_live.py: 0 live reads, 1 dead path - the sole caller 0x517d80 overwrites the flags before any read (lead 2026-10-22, s05)."
+ },
+ "0x005146b3": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "regs wrapper whose hardware path ([0x7ad869]!=0) ends in compiled 0x4a96a0 ('add esp,N'), so PF/AF depend on the stack address. tools/flag_live.py: 0 live reads, 0 unknown, 6 dead paths over all call sites (lead 2026-10-22, s10)."
+ },
+ "0x00515b66": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "regs wrapper whose callee chain ends in compiled 0x4a96a0 ('add esp,N'), so PF/AF depend on the stack address. tools/flag_live.py: the function has no call/jmp sites and no data references anywhere in the image, so no code can read its flags (lead 2026-10-22, s06)."
+ },
+ "0x00515bf8": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "Handler 0x817280 of the table 0x817270 (its only reference), dispatched by 'call [edx*4+0x817270]; popal; pop esi; ret' at 0x5141f2 inside 0x5141b8 (flag-neutral popal/pop; 0x5141b8 already exempt: 0 live reads, 27 dead paths) - the same dispatch as the exempt 0x515eb2. With [0x7ad844]==0xff it forwards the flags of the overlay gate 0x51d1d0 -> compiled 0x4a96a0 ('add esp,0x28'), so PF/AF depend on the stack address (lead check 2026-10-22, s26)."
+ },
+ "0x0051d1df": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "pushal thunk over the 2-D overlay drawer chain ending in compiled 0x4a96a0, whose last flag writer is 'add esp,0x28', so PF/AF depend on the stack address. tools/flag_live.py (2026-10-22): 0 live reads; all other paths dead or unreferenced; the paths that return through handlers 0x515bf8/0x515eb2 (tables 0x817280/0x8172a4) reach the dispatcher 0x5141b8, whose 27 caller paths are dead (as the 0x51d1d0 entry); the rest end in functions with no call/jmp sites or data references (lead, s54)."
+ },
+ "0x0051d26d": {
+  "flags": [
+   "pf",
+   "af"
+  ],
+  "evidence": "pushal thunk over the 2-D overlay drawer chain ending in compiled 0x4a96a0, whose last flag writer is 'add esp,0x28', so PF/AF depend on the stack address. tools/flag_live.py (2026-10-22): 0 live reads, 0 unknown, 24 dead paths; the paths that return through handlers 0x515bf8/0x515eb2 (tables 0x817280/0x8172a4) reach the dispatcher 0x5141b8, whose 27 caller paths are dead (as the 0x51d1d0 entry); the rest end in functions with no call/jmp sites or data references (lead, s54)."
  }
 }

@@ -3,6 +3,7 @@
 struct Unknown_005b41c0;
 struct Unknown_005b41c0_Channel;
 
+// Constructor 0x5ac7a0 installs vtable 0x5f9c80; slot 0x78 is 0x5b3cd0.
 // Slot 0x78 of the object: a thiscall predicate taking the channel id (stack argument), result in al.
 typedef uint8_t (__fastcall *Unknown_005b41c0_Slot78)(Unknown_005b41c0* self, void* edx, uint32_t id);
 // Slot 0x48 of a channel object: a stdcall method (COM style, the object itself is the only argument).
@@ -33,4 +34,4 @@ int32_t __fastcall FUN_005b41c0(Unknown_005b41c0* self, void* /*edx*/, uint32_t 
     }
     return 1;
 }
-GP4_IMPL(0x005b41c0, FUN_005b41c0, "thiscall(ptr[0x270]:{0:ptr[0x80]:{0x78:u32{=0x005c2460}}, 0x25c:ptr[0x80]:{0*32/4:nptr[16]:com=IDirectSoundBuffer}}, u32{=0,1,2,3,4,0x10002}) -> i32")
+GP4_IMPL(0x005b41c0, FUN_005b41c0, "thiscall(ptr[0x2a0]:{*bytes, 0:u32{=0x005f9c80}, 0x25c:ptr[0x80]:{0*32/4:nptr[16]:com=IDirectSoundBuffer}}, u32{=0,1,2,3,4,0x10002,0xffff0007}) -> i32")

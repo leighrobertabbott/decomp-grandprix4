@@ -21,7 +21,7 @@ from pathlib import Path
 from .paths import REPO, build_dir, state_dir
 
 VSWHERE = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
-DLL_BASE = 0x10000000
+DLL_BASE = 0x60000000          # above all captured game heap (build/research/heap_ranges.py), below the traps
 CFLAGS = ["/nologo", "/c", "/O2", "/Oy-", "/arch:IA32", "/fp:precise", "/GS-", "/Gy-", "/GR-",
           "/EHs-c-", "/Zl", "/W3", "/std:c++17", "/Zc:threadSafeInit-", "/D_CRT_SECURE_NO_WARNINGS",
           "/DGP4_RECON=1"]

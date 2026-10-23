@@ -142,12 +142,61 @@ def cmd_show(a):
 
 
 def cmd_try(a):
+    from . import verify as _verify   # [capture-replay patch]
+    _verify._REPLAY_OVERRIDE = getattr(a, "replay", "")
     con = dbm.connect()
-    res = work.try_candidate(con, parse_addr(a.addr), a.file, work.agent_id(a), a.cap,
-                             rerun=getattr(a, "rerun", False))
+    addr = parse_addr(a.addr)
+    res = work.try_candidate(con, addr, a.file, work.agent_id(a), a.cap, rerun=getattr(a, "rerun", False))
     _p(res, True) if a.json else print(work.render_verdict(res))
+    ok = res.get("overall") in ("pass", "pass-pending-runtime")
+    if ok and a.accept:          # commit this verified pass directly: no second verification
+        acc = work.commit(con, addr, work._cand_path(addr, a.file), res, work.agent_id(a))
+        if acc["accepted"]:
+            print(f"ACCEPTED {acc['addr']} -> {acc['dest']} ({acc['state']})")
+        else:
+            print(f"NOT ACCEPTED: {acc['why']}")
+            sys.exit(1)
     # non-zero unless it passed, so "try ... && accept ..." only accepts a pass
-    sys.exit(0 if res.get("overall") in ("pass", "pass-pending-runtime") else 1)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_probe(a):
+    """Run only the ORIGINAL on a candidate's spec: are the generated cases valid, where does the
+    original stop, which inputs are hidden, what coverage do they reach. No attempt is recorded."""
+    from . import verify
+    addr = parse_addr(a.addr)
+    verify._REPLAY_OVERRIDE = getattr(a, "replay", "")   # [capture-replay patch]
+    res = verify.run(addr, candidate=work._cand_path(addr, a.file), agent=work.agent_id(a), cases=a.cases,
+                     original_only=True, replay=getattr(a, "replay", ""))
+    if a.json:
+        return _p(res, True)
+    emu = next((g for g in res.get("gates", []) if g["gate"] == "emu"), None)
+    if res["overall"] != "probe" or emu is None:
+        res["why"] = work._why(res)
+        print(work.render_verdict(res))
+        sys.exit(1)
+    print(f"PROBE {res['addr']}: {emu['passed']} valid / {emu['cases']} cases run on the original")
+    if emu.get('replay_cases') is not None:   # [capture-replay patch]
+        print(f"  replay: {emu['replay_passed']} ok / {emu['replay_cases']} captured cases, "
+              f"{emu['replay_invalid']} invalid")
+        for _k, _v in sorted((emu.get('replay_reasons') or {}).items(), key=lambda kv: -kv[1])[:6]:
+            print(f"    invalid {_v:4}  {_k}")
+    for k, v in sorted(emu.get("invalid_reasons", {}).items(), key=lambda kv: -kv[1]):
+        print(f"  invalid {v:4}  {k}")
+    for k, v in sorted(emu.get("invalid_sites", {}).items(), key=lambda kv: -kv[1])[:8]:
+        print(f"  stopped {v:4}  at {k}")
+    if emu.get("reason"):
+        print(f"  {emu['reason']}")
+    cov = emu.get("coverage") or {}
+    if cov:
+        print(f"  coverage: blocks {cov['blocks_hit']}/{cov['blocks_total']}, branch directions "
+              f"{cov['branch_directions_hit']}/{cov['branch_directions_total']}")
+        if cov.get("missing_blocks"):
+            print(f"  missing blocks: {' '.join(cov['missing_blocks'][:12])}")
+        if cov.get("missing_branch_directions"):
+            print(f"  missing directions: {' '.join(cov['missing_branch_directions'][:12])}")
+    for w in emu.get("warnings", []):
+        print(f"  warning: {w}")
 
 
 def cmd_accept(a):
@@ -290,14 +339,17 @@ def cmd_find(a):
 
 def cmd_verify(a):
     from . import verify
+    verify._REPLAY_OVERRIDE = getattr(a, "replay", "")   # [capture-replay patch]
     res = verify.run(parse_addr(a.addr), candidate=Path(a.file) if a.file else None, agent=work.agent_id(a),
-                     cases=a.cases)
+                     cases=a.cases, replay=getattr(a, "replay", ""))
     res["why"] = work._why(res)
     _p(res, True) if a.json else print(work.render_verdict(res))
 
 
 def cmd_regress(a):
-    """Re-run every gate on every accepted function; report any that no longer pass."""
+    """Re-run every gate on every accepted function; report any that no longer pass. The whole
+    set is built once; the gates run in --jobs processes."""
+    import os
     from . import verify
     con = dbm.connect()
     rows = con.execute("SELECT addr, state FROM ledger WHERE state IN ('accepted','accepted-runtime') "
@@ -305,17 +357,17 @@ def cmd_regress(a):
     if a.addr:
         wanted = {int(x, 16) for x in a.addr}
         rows = [r for r in rows if r["addr"] in wanted]
+    jobs = a.jobs or max(1, (os.cpu_count() or 4) - 2)
     broken, weak = [], []
-    for r in rows:
-        res = verify.run(r["addr"], agent="regress", cases=a.cases)
+    for addr, res in verify.regress([r["addr"] for r in rows], a.cases, jobs):
         ok = res["overall"] in ("pass", "pass-pending-runtime")
-        print(f"{hx(r['addr'])} {dbm.name_of(con, r['addr'])}: {res['overall']}")
+        print(f"{hx(addr)} {dbm.name_of(con, addr)}: {res['overall']}", flush=True)
         if not ok:
-            broken.append(r["addr"])
-            print("   " + work._why(res)[:400])
+            broken.append(addr)
+            print("   " + (res.get("why") or work._why(res))[:400], flush=True)
         emu = next((g for g in res.get("gates", []) if g["gate"] == "emu"), {})
         if emu.get("unvaried_inputs"):
-            weak.append(r["addr"])
+            weak.append(addr)
             print(f"   weak: unvaried data inputs {emu['unvaried_inputs'][:6]}")
     print(f"regression: {len(rows) - len(broken)}/{len(rows)} accepted functions still pass; "
           f"{len(weak)} rest partly on unvaried game data")
@@ -336,6 +388,16 @@ def cmd_fpucw(a):
 def cmd_ghidra(a):
     from . import ghidra
     ghidra.main(a)
+
+
+def cmd_capture(a):   # [capture-replay patch]
+    from . import capture
+    if a.caction == "import":
+        _p(capture.cmd_import(a.src, a.name, REPO), True)
+    elif a.caction == "stats":
+        _p(capture.cmd_stats(REPO), True)
+    elif a.caction == "list":
+        _p(capture.cmd_list(parse_addr(a.addr), REPO), True)
 
 
 def cmd_runtime(a):
@@ -365,9 +427,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_claim)
     s = w.add_parser("show"); s.add_argument("addr"); s.add_argument("--asm", action="store_true"); s.set_defaults(fn=cmd_show)
     s = w.add_parser("try"); s.add_argument("addr"); s.add_argument("file")
+    s.add_argument("--replay", default="")   # [capture-replay patch]
     s.add_argument("--rerun", action="store_true", help="lead only: re-verify an unchanged file")
     s.add_argument("--cap", type=int, default=work.DEFAULT_CAP); s.add_argument("--json", action="store_true")
+    s.add_argument("--accept", action="store_true", help="commit it if it passes (no second verification)")
     s.set_defaults(fn=cmd_try)
+    s = w.add_parser("probe", help="run only the original on the candidate's spec (validity, coverage)")
+    s.add_argument("addr"); s.add_argument("file"); s.add_argument("--cases", type=int)
+    s.add_argument("--replay", default="")   # [capture-replay patch]
+    s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_probe)
     s = w.add_parser("accept"); s.add_argument("addr"); s.add_argument("file"); s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_accept)
     s = w.add_parser("defer"); s.add_argument("addr"); s.add_argument("why"); s.add_argument("--needs")
@@ -397,16 +465,24 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("find", help="search strings and names"); s.add_argument("pattern"); s.set_defaults(fn=cmd_find)
     s = sub.add_parser("verify", help="run the gates without recording an attempt")
     s.add_argument("addr"); s.add_argument("--file"); s.add_argument("--cases", type=int)
+    s.add_argument("--replay", default="")   # [capture-replay patch]
     s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_verify)
     sub.add_parser("export", help="(lead) write progress/ snapshots").set_defaults(fn=cmd_export)
     s = sub.add_parser("regress", help="re-verify every accepted function")
     s.add_argument("--cases", type=int, default=100)
+    s.add_argument("--jobs", type=int, help="worker processes (default: CPUs - 2)")
     s.add_argument("--addr", nargs="*", help="only these accepted functions (hex)"); s.set_defaults(fn=cmd_regress)
     s = sub.add_parser("fpucw", help="(lead) set the oracle's x87 control word"); s.add_argument("value")
     s.set_defaults(fn=cmd_fpucw)
     s = sub.add_parser("ghidra", help="(lead) optional Ghidra pseudocode export/import")
     s.add_argument("action", choices=["analyze", "export", "import"]); s.add_argument("--limit", type=int)
     s.set_defaults(fn=cmd_ghidra)
+    s = sub.add_parser("capture", help="import/inspect in-game capture sessions (T1r replay)")   # [capture-replay patch]
+    csub = s.add_subparsers(dest="caction", required=True)
+    ci = csub.add_parser("import"); ci.add_argument("src"); ci.add_argument("--session", dest="name")
+    csub.add_parser("stats")
+    cl = csub.add_parser("list"); cl.add_argument("addr")
+    s.set_defaults(fn=cmd_capture)
     s = sub.add_parser("runtime", help="(lead) prepare/run the in-game T2 harness")
     s.add_argument("action", choices=["prepare", "install", "uninstall", "coverage-import"])
     s.add_argument("arg", nargs="?"); s.set_defaults(fn=cmd_runtime)

@@ -28,4 +28,4 @@ void __cdecl FUN_005463a8(gp4::Regs* r) {
     }
     *r = c;
 }
-GP4_IMPL(0x005463a8, FUN_005463a8, "regs(eax:u32{0,1,5,9,10,99,100,12345,0xfffffffb,0xffffffff,0xffff0000,0x7fffffff,0x80000000,1000000}, ebx:u32{0x0030,0x0020,0x4030,0x4020,0x8030,0x8020,0xc030,0xc020,0xe030,0xe020,0x2030,0x6030,0xc000,0x8000}, ecx:u32[0..0x20]) -> (eax, ecx, edx, edi, cf, pf, af, zf, sf, of); globals=fuzz:i32+layout=surf_0054654a; emu=skip:win32 TextOutA")
+GP4_IMPL(0x005463a8, FUN_005463a8, "regs(eax:u32{0,1,5,9,10,99,100,12345,0xfffffffb,0xffffffff,0xffff0000,0x7fffffff,0x80000000,1000000}, ebx:u32{0x0030,0x0020,0x4030,0x4020,0x8030,0x8020,0xc030,0xc020,0xe030,0xe020,0x2030,0x6030,0xc000,0x8000}, ecx:u32[0..0x20]) -> (eax, ecx, edx, edi, cf, pf, af, zf, sf, of); globals=fuzz:i32+layout=surf_0054654a; gfields={0x00831560:i32[0..64], 0x00831564:i32[0..8], 0x007ab53c:u8{=0,1}}; emu=skip:win32 TextOutA")

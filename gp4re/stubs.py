@@ -487,6 +487,48 @@ class ImportStubs:
         self.tls.pop(i, None)
         return 1, (i,)
 
+    # ------------------------------------------------ registry: an empty one (every key is missing)
+    # A valid environment the game handles (D3DX's CPU-dispatch setup asks for an optional key,
+    # GP4 for optional settings); the calls are logged and compared like every other import.
+    def reg_open_key(self, hkey, sub, ph):
+        logged = (hkey, self._cstring(sub) if sub else None, self._norm(ph))
+        if ph:
+            self._write(ph, b"\0\0\0\0")
+        return 2, logged                             # ERROR_FILE_NOT_FOUND
+
+    def reg_open_key_ex(self, hkey, sub, options, sam, ph):
+        eax, logged = self.reg_open_key(hkey, sub, ph)
+        return eax, logged + (options, sam)
+
+    def reg_query_value_ex(self, hkey, name, reserved, ptype, data, pcb):
+        return 6, (hkey, self._cstring(name) if name else None, self._norm(ptype), self._norm(data), self._norm(pcb))
+
+    def reg_close_key(self, hkey):
+        return 6, (hkey,)                            # ERROR_INVALID_HANDLE: no key is ever open
+
+    def get_version_ex(self, p):
+        """A fixed Windows XP SP3 (5.1.2600, NT platform): OSVERSIONINFOA, or the EX form (size 156)."""
+        size = struct.unpack("<I", bytes(self.uc.mem_read(p, 4)))[0] if p else 0
+        if size not in (148, 156):
+            self.last_error = 87                     # ERROR_INVALID_PARAMETER
+            return 0, (self._norm(p), size)
+        info = struct.pack("<5I", size, 5, 1, 2600, 2) + b"Service Pack 3".ljust(128, b"\0")
+        if size == 156:
+            info += struct.pack("<HHHBB", 3, 0, 0x100, 1, 0)   # SP 3.0, suite single-user TS, workstation
+        self._write(p, info)
+        return 1, (self._norm(p), size)
+
+    def is_processor_feature_present(self, feature):
+        """No extension reported (MMX, SSE, 3DNow!, ...): D3DX's CPU dispatch then keeps its plain x87
+        routines - a valid configuration, and the one the emulator runs most faithfully."""
+        return 0, (feature,)
+
+    def get_file_type(self, h):
+        if self._file(h) is not None:
+            return 1, (h,)                           # FILE_TYPE_DISK
+        self.last_error = 6                          # ERROR_INVALID_HANDLE
+        return 0, (h,)                               # FILE_TYPE_UNKNOWN
+
     def get_last_error(self):
         return self.last_error, ()
 
@@ -650,6 +692,13 @@ STUBS = {
     "kernel32.dll!TlsSetValue": (2, ImportStubs.tls_set),
     "kernel32.dll!TlsFree": (1, ImportStubs.tls_free),
     "kernel32.dll!GetLastError": (0, ImportStubs.get_last_error),
+    "kernel32.dll!GetFileType": (1, ImportStubs.get_file_type),
+    "kernel32.dll!GetVersionExA": (1, ImportStubs.get_version_ex),
+    "kernel32.dll!IsProcessorFeaturePresent": (1, ImportStubs.is_processor_feature_present),
+    "advapi32.dll!RegOpenKeyA": (3, ImportStubs.reg_open_key),
+    "advapi32.dll!RegOpenKeyExA": (5, ImportStubs.reg_open_key_ex),
+    "advapi32.dll!RegQueryValueExA": (6, ImportStubs.reg_query_value_ex),
+    "advapi32.dll!RegCloseKey": (1, ImportStubs.reg_close_key),
     "kernel32.dll!SetLastError": (1, ImportStubs.set_last_error),
     "kernel32.dll!VirtualAlloc": (4, ImportStubs.virtual_alloc),
     "kernel32.dll!VirtualFree": (3, ImportStubs.virtual_free),

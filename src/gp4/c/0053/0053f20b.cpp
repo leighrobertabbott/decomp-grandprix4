@@ -13,6 +13,8 @@ void __cdecl FUN_0053f20b(gp4::Regs* r) {
     gp4::Regs c = *r;
     c.st_in = 0;
     c.st_out = 0;
+    c.st_xin_mask = 0;
+    c.st_xout_mask = 0;
 
     const uint32_t text = static_cast<uint32_t>(GP4_GLOBAL(uint8_t, 0x007ab4a4)) * 0x40u + 0x007ab1a4u;
     uint32_t node = 0x008484b0u;
@@ -25,7 +27,7 @@ void __cdecl FUN_0053f20b(gp4::Regs* r) {
 
     c.eax = text;
     c.ebx = text + 0x20u;
-    c.ecx = 0;
+    c.ecx = 0u;
     c.esi = 0x008484b0u;
     c.eflags = gp4::flags::merge(c.eflags, gp4::flags::add32(text, 0x20u));
     gp4::call_regs(0x0053c8af, c);
@@ -39,4 +41,4 @@ void __cdecl FUN_0053f20b(gp4::Regs* r) {
     c.eax = index + 0x0053f25cu;
     *r = c;
 }
-GP4_IMPL(0x0053f20b, FUN_0053f20b, "regs(edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=fuzz:i32+layout=case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70; gfields={0x008484b0:ptr[0x40]:{*bytes, 0:ptr[0x40]:{*bytes, 0:ptr[0x40]:{*bytes, 0:ptr[0x40]:bytes}}}}; emu=skip:win32 PeekMessageA")
+GP4_IMPL(0x0053f20b, FUN_0053f20b, "regs(edx:u32, edi:u32, ebp:u32) -> (eax, ebx, ecx, edx, esi, edi, ebp, cf, pf, af, zf, sf, of); globals=layout=case_0054fd4d+anim_0052822a+slots_005388ed+cells_00527eae+slot8_005388ba+surfcopy_00549d55+frame_0082fd70+slots_007ab1a4; emu=skip:win32 PeekMessageA")

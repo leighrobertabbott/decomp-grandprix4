@@ -8,7 +8,9 @@
 //   DAT_00622ca8 = 0
 // The original keeps the sqrt result on the x87 stack (80-bit) into fpatan, so the
 // intermediate chain is computed on extended values and narrowed only at each qword store.
-void __cdecl FUN_00402305() {
+// Hand-written callers read edx after the call, so this is a regs routine that leaves every
+// register alone.
+void __cdecl FUN_00402305(gp4::Regs* /*r*/) {
     using namespace gp4::x87;
     const Ext x = ext(GP4_GLOBAL(double, 0x00622c80));
     const Ext z = ext(GP4_GLOBAL(double, 0x00622c90));
@@ -18,4 +20,4 @@ void __cdecl FUN_00402305() {
     GP4_GLOBAL(double, 0x00622ca0) = narrow(fpatan(x, z));
     GP4_GLOBAL(double, 0x00622ca8) = 0.0;
 }
-GP4_IMPL(0x00402305, FUN_00402305, "cdecl() -> void; globals=fuzz:f64")
+GP4_IMPL(0x00402305, FUN_00402305, "regs() -> (); globals=fuzz:f64")
